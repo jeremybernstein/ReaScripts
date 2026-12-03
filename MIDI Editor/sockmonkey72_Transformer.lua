@@ -1,11 +1,13 @@
 -- @description MIDI Transformer
--- @version 1.1.0-beta.11
+-- @version 1.1.0-beta.12
 -- @author sockmonkey72
 -- @about
 --   # MIDI Transformer
 -- @changelog
---   - improve 'Export Script' row layout so we don't need additional vertical space
---   - de-jank Preset Notes field, should be more reliable
+--   - add the ability to respect REAPER's "Options: CC selection follows note selection",
+--     or ignore it (force CC movement with notes on/off), also in the quantizer script.
+--   - fix multi-item selection scope bug
+--   - fix inaccurate event counts with multi-item selections
 -- @provides
 --   {Transformer}/*
 --   Transformer/icons/*
@@ -26,7 +28,7 @@
 -----------------------------------------------------------------------------
 --------------------------------- STARTUP -----------------------------------
 
-local versionStr = '1.1.0-beta.11'
+local versionStr = '1.1.0-beta.12'
 
 local r = reaper
 
@@ -3175,6 +3177,12 @@ local function windowFn()
   if tx.getWantsStripRepetitions() then
     scopeFlagsLabel = scopeFlagsLabel .. ' [F]'
   end
+  local moveCCsMode = tx.getMoveCCsWithNotes()
+  if moveCCsMode == 'never' then
+    scopeFlagsLabel = scopeFlagsLabel .. ' [M-]'
+  elseif moveCCsMode == 'always' then
+    scopeFlagsLabel = scopeFlagsLabel .. ' [M+]'
+  end
   ImGui.Button(ctx, scopeFlagsLabel, DEFAULT_ITEM_WIDTH * 2.5)
   if ImGui.IsItemHovered(ctx) and ImGui.IsMouseClicked(ctx, 0) then
     ImGui.OpenPopup(ctx, 'actionScopeFlagsMenu')
@@ -3198,6 +3206,15 @@ local function windowFn()
       if ret then
         tx.setWantsStripRepetitions(v)
         doUpdate()
+      end
+      ImGui.Separator(ctx)
+      ImGui.Text(ctx, 'Move CCs with Notes:')
+      local curMode = tx.getMoveCCsWithNotes()
+      for _, opt in ipairs({ { nil, 'Follow REAPER (CC sel. follows note sel.)' }, { 'never', 'Never' }, { 'always', 'Always (ignore selection)' } }) do
+        if ImGui.RadioButton(ctx, opt[2], curMode == opt[1]) then
+          tx.setMoveCCsWithNotes(opt[1])
+          doUpdate()
+        end
       end
     end
   )

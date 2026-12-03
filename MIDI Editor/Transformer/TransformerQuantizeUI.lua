@@ -672,6 +672,27 @@ function QuantizeUI.render(ctx, ImGui, params, options)
     if options.onFixOverlapsChanged then options.onFixOverlapsChanged(val) end
   end
 
+  -- only hosts that handle it (Transformer has its own in the Post-Action menu)
+  if options.onMoveCCsWithNotesChanged then
+    local modes = { nil, 'never', 'always' }
+    local cur = params.moveCCsWithNotes == 'never' and 1 or params.moveCCsWithNotes == 'always' and 2 or 0
+    ImGui.Dummy(ctx, 0, 2)
+    ImGui.AlignTextToFramePadding(ctx)
+    ImGui.Text(ctx, 'Move CCs:')
+    ImGui.SameLine(ctx)
+    ImGui.SetNextItemWidth(ctx, ImGui.GetContentRegionAvail(ctx) - 2) -- match other rows' right edge
+    rv, val = ImGui.Combo(ctx, '##moveCCs', cur, 'Follow REAPER\0Never\0Always\0')
+    if ImGui.IsItemHovered(ctx) then
+      ImGui.SetTooltip(ctx, 'Move CCs under quantized notes along with them.\nFollow REAPER: selected CCs, if \'CC selection follows note selection\' is on.\nAlways: all CCs under the notes, ignoring selection.')
+    end
+    if rv then
+      params.moveCCsWithNotes = modes[val + 1]
+      changed = true
+      options.onMoveCCsWithNotesChanged(params.moveCCsWithNotes)
+    end
+    ImGui.Dummy(ctx, 0, 2)
+  end
+
   -- invoke generic callback if any change occurred
   if changed and options.onChanged then
     options.onChanged()

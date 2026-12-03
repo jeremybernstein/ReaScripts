@@ -81,6 +81,7 @@ local targetIndex = 0  -- 0=Position only, 1=Position + note end, 2=Position + n
 local targetItems = 'Position only\0Position + note end\0Position + note length\0Note end only\0Note length only\0'
 local strength = 100  -- 0-100
 local fixOverlaps = false
+local moveCCsWithNotes = nil -- nil = follow REAPER, 'never', 'always' (see TransformerLib)
 local previewActive = false  -- true when preview is showing (replaces inverted 'bypass')
 local previewLatched = false  -- true when opt-clicked to stay on
 local previewButtonDown = false  -- true while mouse is held on preview button
@@ -263,6 +264,10 @@ local function initializeQuantizeState()
   end
   if r.HasExtState(scriptID, 'fixOverlaps') then
     fixOverlaps = r.GetExtState(scriptID, 'fixOverlaps') == 'true'
+  end
+  if r.HasExtState(scriptID, 'moveCCsWithNotes') then
+    local val = r.GetExtState(scriptID, 'moveCCsWithNotes')
+    moveCCsWithNotes = (val == 'never' or val == 'always') and val or nil
   end
   -- preview state not persisted (always starts off)
   if r.HasExtState(scriptID, 'gridMode') then
@@ -589,6 +594,7 @@ local function buildPresetTable()
     actionMacro = table.concat(actions, ' && '),
     notes = '',
     rangeFilterGrid = rangeFilterGrid,
+    moveCCsWithNotes = moveCCsWithNotes,
   }
 end
 
@@ -934,6 +940,7 @@ local function isModified()
     or lengthGridDivIndex ~= loadedPresetState.lengthGridDivIndex
     or swingStrength ~= loadedPresetState.swingStrength
     or fixOverlaps ~= loadedPresetState.fixOverlaps
+    or moveCCsWithNotes ~= loadedPresetState.moveCCsWithNotes
     or canMoveLeft ~= loadedPresetState.canMoveLeft
     or canMoveRight ~= loadedPresetState.canMoveRight
     or canShrink ~= loadedPresetState.canShrink
@@ -961,6 +968,7 @@ local function capturePresetState()
     lengthGridDivIndex = lengthGridDivIndex,
     swingStrength = swingStrength,
     fixOverlaps = fixOverlaps,
+    moveCCsWithNotes = moveCCsWithNotes,
     canMoveLeft = canMoveLeft,
     canMoveRight = canMoveRight,
     canShrink = canShrink,
@@ -1098,7 +1106,9 @@ local function loadQuantizePreset(name, fromPath)
     -- clamp lengthGridDivIndex to valid range (max 10 now that Groove is removed)
     if lengthGridDivIndex > 10 then lengthGridDivIndex = 10 end
     swingStrength = ui.swingStrength or swingStrength
-    fixOverlaps = ui.fixOverlaps or fixOverlaps
+    if ui.fixOverlaps ~= nil then fixOverlaps = ui.fixOverlaps end
+    -- absent = follow REAPER, so don't fall back to the current value
+    moveCCsWithNotes = (ui.moveCCsWithNotes == 'never' or ui.moveCCsWithNotes == 'always') and ui.moveCCsWithNotes or nil
     -- preview state intentionally not restored from presets
 
     canMoveLeft = ui.canMoveLeft ~= false  -- default true if missing (old presets)
@@ -1135,6 +1145,7 @@ local function loadQuantizePreset(name, fromPath)
     r.SetExtState(scriptID, 'lengthGridDivIndex', tostring(lengthGridDivIndex), true)
     r.SetExtState(scriptID, 'swingStrength', tostring(swingStrength), true)
     r.SetExtState(scriptID, 'fixOverlaps', tostring(fixOverlaps), true)
+    r.SetExtState(scriptID, 'moveCCsWithNotes', moveCCsWithNotes or '', true)
     r.SetExtState(scriptID, 'canMoveLeft', tostring(canMoveLeft), true)
     r.SetExtState(scriptID, 'canMoveRight', tostring(canMoveRight), true)
     r.SetExtState(scriptID, 'canShrink', tostring(canShrink), true)
@@ -1628,25 +1639,26 @@ local function loop()
   local noteCount = 0
   local eventCount = 0
   local hasCount = false
-  local editor = r.MIDIEditor_GetActive()
-  local take = editor and r.MIDIEditor_GetTake(editor)
+  local countTakes = getAffectedTakes()
 
-  if take then
-    if scopeIndex == 0 then  -- All notes
-      noteCount = countAllNotes(take)
-      hasCount = true
-    elseif scopeIndex == 1 then  -- Selected notes
-      noteCount = countSelectedNotes(take)
-      hasCount = true
-    elseif scopeIndex == 2 then  -- All events
-      noteCount = countAllNotes(take)
-      eventCount = countAllEvents(take)
-      hasCount = true
-    elseif scopeIndex == 3 then  -- Selected events
-      noteCount = countSelectedNotes(take)
-      eventCount = countSelectedEvents(take)
-      hasCount = true
+  if #countTakes > 0 then
+    local wantsSelected = scopeIndex == 1 or scopeIndex == 3
+    -- mirror TransformerLib: no selection in any editable take = everything
+    if wantsSelected then
+      local anySelected = false
+      for _, t in ipairs(countTakes) do
+        if r.MIDI_EnumSelEvts(t, -1) ~= -1 then anySelected = true break end
+      end
+      wantsSelected = anySelected
     end
+    local wantsEvents = scopeIndex == 2 or scopeIndex == 3
+    for _, t in ipairs(countTakes) do
+      noteCount = noteCount + (wantsSelected and countSelectedNotes(t) or countAllNotes(t))
+      if wantsEvents then
+        eventCount = eventCount + (wantsSelected and countSelectedEvents(t) or countAllEvents(t))
+      end
+    end
+    hasCount = true
   end
 
   -- build count display string (only non-zero)
@@ -1964,6 +1976,7 @@ local function loop()
       lengthGridDivIndex = lengthGridDivIndex,
       swingStrength = swingStrength,
       fixOverlaps = fixOverlaps,
+      moveCCsWithNotes = moveCCsWithNotes,
       canMoveLeft = canMoveLeft,
       canMoveRight = canMoveRight,
       canShrink = canShrink,
@@ -2038,6 +2051,11 @@ local function loop()
       onFixOverlapsChanged = function(val)
         fixOverlaps = val
         r.SetExtState(scriptID, 'fixOverlaps', tostring(val), true)
+        markControlChanged()
+      end,
+      onMoveCCsWithNotesChanged = function(val)
+        moveCCsWithNotes = val
+        r.SetExtState(scriptID, 'moveCCsWithNotes', val or '', true)
         markControlChanged()
       end,
       onCanMoveLeftChanged = function(val)

@@ -178,6 +178,7 @@ clearFindPostProcessingInfo()
 local currentActionScope = adefs.actionScopeFromNotation()
 local currentActionScopeFlags = adefs.actionScopeFlagsFromNotation()
 local currentStripRepetitions = false
+local currentMoveCCsWithNotes = nil -- nil = follow REAPER, 'never', 'always'
 
 local scriptIgnoreSelectionInArrangeView = false
 
@@ -1757,7 +1758,15 @@ local function getNextTake()
   return nil
 end
 
-local function initializeTake(take)
+-- REAPER decides 'no selection = everything' across all editable takes, not per take
+local function anyTakeHasSelectedEvents(takes)
+  for _, v in ipairs(takes) do
+    if r.MIDI_EnumSelEvts(v.take, -1) ~= -1 then return true end
+  end
+  return false
+end
+
+local function initializeTake(take, takesHaveSelection)
   local onlySelected = false
   local onlyNotes = false
   local activeNoteRow = false
@@ -1766,7 +1775,7 @@ local function initializeTake(take)
   mu.MIDI_InitializeTake(take) -- reset this each cycle
   if fdefs.findScopeTable[currentFindScope].notation == '$midieditor' then
     if currentFindScopeFlags & fdefs.FIND_SCOPE_FLAG_SELECTED_ONLY ~= 0 then
-      if mu.MIDI_EnumSelEvts(take, -1) ~= -1 then
+      if takesHaveSelection then
         onlySelected = true
       end
     end
@@ -1957,14 +1966,63 @@ local function selectEntriesInTake(take, eventTab, wantsSelect)
   end
 end
 
+-- API edits don't drag CCs along like ME mouse edits do. CCs on a moved note's channel within
+-- its original span shift by its delta. earliest covering note wins. REAPER-style = selected only.
+local function moveFollowingCCs(take, eventTab, origNotes, ignoreSelection)
+  local notesByChan = {}
+  local inEventTab = {}
+  for _, event in ipairs(eventTab) do
+    local orig = origNotes[event]
+    if orig and getEventType(event) == gdefs.NOTE_TYPE then
+      notesByChan[orig.chan] = notesByChan[orig.chan] or {}
+      table.insert(notesByChan[orig.chan], { start = orig.ppqpos, stop = orig.endppqpos, delta = event.ppqpos - orig.ppqpos })
+    elseif getEventType(event) == gdefs.CC_TYPE and not event.orig_type then
+      inEventTab[event.idx] = true
+    end
+  end
+  for _, notes in pairs(notesByChan) do
+    table.sort(notes, function(a, b) return a.start < b.start end)
+  end
+
+  local moves = {}
+  local ccidx = mu.MIDI_EnumCC(take, -1)
+  while ccidx ~= -1 do
+    if not inEventTab[ccidx] then
+      local _, selected, _, ppqpos, _, chan = mu.MIDI_GetCC(take, ccidx)
+      local notes = (selected or ignoreSelection) and notesByChan[chan]
+      if notes then
+        for _, note in ipairs(notes) do
+          if note.start > ppqpos then break end
+          if ppqpos < note.stop then
+            if note.delta ~= 0 then moves[#moves + 1] = { idx = ccidx, ppqpos = ppqpos + note.delta } end
+            break
+          end
+        end
+      end
+    end
+    ccidx = mu.MIDI_EnumCC(take, ccidx)
+  end
+  -- collect first, then move: don't mutate while enumerating
+  for _, move in ipairs(moves) do
+    mu.MIDI_SetCC(take, move.idx, nil, nil, move.ppqpos, nil, nil, nil, nil)
+  end
+end
+
 local function transformEntryInTake(take, eventTab, actionFn, contextTab, replace)
   local replaceTab = replace and {} or nil
   local timeAdjust = getTimeOffset()
 
   local prevEvents = {}
+  local ignoreSelection = currentMoveCCsWithNotes == 'always'
+  -- 40472 'CC selection follows note selection' is what makes CCs ride along in the ME
+  local origNotes = (ignoreSelection
+    or (currentMoveCCsWithNotes ~= 'never' and r.GetToggleCommandStateEx(32060, 40472) == 1)) and {} or nil
 
   for _, event in ipairs(eventTab) do
     local eventType = getEventType(event)
+    if origNotes and eventType == gdefs.NOTE_TYPE and not event.orig_type and (event.selected or ignoreSelection) then
+      origNotes[event] = { ppqpos = event.ppqpos, endppqpos = event.endppqpos, chan = event.chan }
+    end
     actionFn(event, getSubtypeValueName(event), getMainValueName(event), contextTab)
     event.ppqpos = r.MIDI_GetPPQPosFromProjTime(take, event.projtime - timeAdjust)
     postProcessSelection(event)
@@ -2043,6 +2101,8 @@ local function transformEntryInTake(take, eventTab, actionFn, contextTab, replac
       end
     end
   end
+
+  if origNotes and next(origNotes) then moveFollowingCCs(take, eventTab, origNotes, ignoreSelection) end
 
   preProcessSelection(take)
   for _, event in ipairs(eventTab) do
@@ -2423,9 +2483,10 @@ local function processAction(execute, fromScript, skipUndo, ctx)
   end
   r.PreventUIRefresh(1)
 
+  local takesHaveSelection = anyTakeHasSelectedEvents(takes)
   for _, v in ipairs(takes) do
     local take = v.take
-    initializeTake(take)
+    initializeTake(take, takesHaveSelection)
 
     makeContextInfo(take, ctx)
 
@@ -2634,7 +2695,8 @@ local function getCurrentPresetState()
     notes = libPresetNotesBuffer ~= '' and libPresetNotesBuffer or nil,
     scriptIgnoreSelectionInArrangeView = false,
     notesInChord = tg.getNotesInChord(),
-    stripRepetitions = currentStripRepetitions or nil
+    stripRepetitions = currentStripRepetitions or nil,
+    moveCCsWithNotes = currentMoveCCsWithNotes
   }
   return presetTab
 end
@@ -2748,6 +2810,7 @@ local function loadPresetFromTable(presetTab)
   scriptIgnoreSelectionInArrangeView = presetTab.scriptIgnoreSelectionInArrangeView
   tg.setNotesInChord(presetTab.notesInChord)
   currentStripRepetitions = presetTab.stripRepetitions
+  currentMoveCCsWithNotes = (presetTab.moveCCsWithNotes == 'never' or presetTab.moveCCsWithNotes == 'always') and presetTab.moveCCsWithNotes or nil
   return presetTab.notes or '' -- notes is omitted from the preset when empty, callers want a string
 end
 
@@ -2889,8 +2952,9 @@ getHasTable = function()
 
     local count = 0
 
+    local takesHaveSelection = anyTakeHasSelectedEvents(takes)
     for _, v in ipairs(takes) do
-      initializeTake(v.take)
+      initializeTake(v.take, takesHaveSelection)
       local findFn, _, findRange = processFind(v.take, true)
       local _, contextTab = runFind(findFn, { wantsEventPreprocessing = true, findRange = findRange, take = v.take, PPQ = mu.MIDI_GetPPQ(v.take) })
       local tab = contextTab.hasTable
@@ -3115,6 +3179,8 @@ TransformerLib.isANote = isANote
 
 TransformerLib.getWantsStripRepetitions = function() return currentStripRepetitions end
 TransformerLib.setWantsStripRepetitions = function(way) currentStripRepetitions = way and true or false end
+TransformerLib.getMoveCCsWithNotes = function() return currentMoveCCsWithNotes end
+TransformerLib.setMoveCCsWithNotes = function(mode) currentMoveCCsWithNotes = (mode == 'never' or mode == 'always') and mode or nil end
 
 TransformerLib.TypeRegistry = TypeRegistry
 
